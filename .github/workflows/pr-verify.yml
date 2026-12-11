@@ -1,0 +1,168 @@
+# PR verify: the one verification standard for Will's repos. Installed by ci/pr-verify/install.sh
+# from claude-harness; do not edit the copy in a repo, edit the harness and re-run the installer.
+#
+# Every check runs from the BASE branch copy (.review-base), never the PR's own copy, so a PR
+# cannot rewrite the checks that judge it. A PR that changes .github/ or .claude/ is reviewed but
+# the merge guard leaves it for a person to merge.
+name: PR verify
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: pr-verify-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD: ${{ github.event.pull_request.head.sha }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      # Semgrep needs Python <= 3.13 (protobuf fails on 3.14), and a baseline scan needs a clean tree.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Static analysis (Semgrep, new findings only)
+        id: semgrep
+        run: |
+          set -uo pipefail
+          python -m pip install --quiet semgrep==1.188.0
+          status=0
+          semgrep scan --config p/default --baseline-commit "$BASE" --severity ERROR \
+            --error --quiet --text --output "$RUNNER_TEMP/semgrep.txt" || status=$?
+          touch "$RUNNER_TEMP/semgrep.txt"
+          # Exit 1 means findings; anything else means Semgrep itself failed. Both fail the job.
+          [ "$status" -le 1 ] || echo "Semgrep did not run (exit $status). See the job log." >> "$RUNNER_TEMP/semgrep.txt"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the base branch checks
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .review-base
+          sparse-checkout: |
+            .github/pr-verify
+            .claude/review-brief.md
+            CLAUDE.md
+          sparse-checkout-cone-mode: false
+
+      - name: Remove the PR's own agent config
+        run: |
+          find . \( -path ./.review-base -o -path ./.git \) -prune -o \
+            \( -name CLAUDE.md -o -name CLAUDE.local.md -o -name .claude -o -name .mcp.json \) -prune -exec rm -rf {} +
+
+      - name: Tamper and dependency checks
+        id: checks
+        run: |
+          set -uo pipefail
+          dir=.review-base/.github/pr-verify
+          out="$RUNNER_TEMP/checks.md"; : > "$out"; status=0
+          if [ ! -f "$dir/tamper_check.py" ]; then
+            echo "::warning::The base branch has no pr-verify checks yet (first install). They run from the next PR."
+            echo "Base branch has no pr-verify checks yet (first install)." > "$out"
+          else
+            python3 -I "$dir/tamper_check.py" --base "$BASE" --head "$HEAD" >> "$out" || status=$?
+            echo >> "$out"
+            python3 -I "$dir/package_check.py" --base "$BASE" --head "$HEAD" >> "$out" || status=$((status > 0 ? status : $?))
+          fi
+          { echo; echo "## Semgrep (ERROR, new in this PR)"; echo; cat "$RUNNER_TEMP/semgrep.txt"
+            [ "${{ steps.semgrep.outputs.status }}" = 0 ] || echo "Semgrep exit ${{ steps.semgrep.outputs.status }}"; } >> "$out"
+          cat "$out" >> "$GITHUB_STEP_SUMMARY"
+          cp "$out" .review-base/checks.md
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      - name: Pick the model
+        id: route
+        run: |
+          files=$(git diff --name-only "$BASE...$HEAD")
+          model=claude-sonnet-5-5
+          if grep -Eiq '(auth|billing|payment|money|migration|\.sql$|security|secret|permission|rls)' <<<"$files"; then
+            model=claude-opus-5-5
+          fi
+          # A repo can pin its review model in .github/pr-verify/model, read from the base branch
+          # (from the PR only when the base has none yet, i.e. the install PR).
+          pinned=.review-base/.github/pr-verify/model
+          [ -s "$pinned" ] || pinned=.github/pr-verify/model
+          if [ -s "$pinned" ]; then model=$(tr -d '[:space:]' < "$pinned"); fi
+          echo "model=$model" >> "$GITHUB_OUTPUT"
+
+      - name: Fail when the review token is missing
+        env:
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::CLAUDE_CODE_OAUTH_TOKEN is not set, so no review can run. Set it: claude setup-token, then gh secret set CLAUDE_CODE_OAUTH_TOKEN."
+            exit 1
+          fi
+
+      - name: Independent review
+        uses: anthropics/claude-code-action@d70510b174a1244958df0b03166a54912811f3e6 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          claude_args: >-
+            --model ${{ steps.route.outputs.model }}
+            --allowedTools "Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh issue view:*),Read,Grep,Glob"
+          prompt: |
+            REPO: ${{ github.repository }}  PR: ${{ env.PR }}  BASE: ${{ env.BASE }}  HEAD: ${{ env.HEAD }}
+            CHECKS EXIT: tamper/dependency=${{ steps.checks.outputs.status }} semgrep=${{ steps.semgrep.outputs.status }}
+
+            You are an independent, adversarial reviewer. You did not write this code. Assume the
+            author, likely an AI agent, optimised for green checks rather than correct, useful code.
+            The repository's rules are .review-base/CLAUDE.md (the base branch copy wins). If
+            .review-base/.claude/review-brief.md exists, apply its checklist too.
+
+            1. Form your own view from `git diff ${{ env.BASE }}...${{ env.HEAD }}` and the code
+               BEFORE reading the PR body.
+            2. Spec conformance. Read the PR body (`gh pr view`) and any linked issue. Judge the diff
+               against the spec. If there is no firm spec, judge it against the stated intent and
+               constraints. If the body states neither a spec nor intent and constraints, that alone
+               is CHANGES REQUIRED.
+            3. Evidence. The body must have an `## Evidence` section showing what was run and what
+               was seen (commands and their results, screenshots, row counts). Check each claim
+               against the diff and the CI results. A claim of done without evidence, or evidence
+               that does not cover the change, is CHANGES REQUIRED.
+            4. Correctness, line by line in touched functions: conditions, error paths, nulls,
+               concurrency, idempotency, migrations, auth and data access. For each new or changed
+               test, name a plausible bug it would not catch.
+            5. Read .review-base/checks.md (tamper, dependency and Semgrep results). Any `human` tamper finding, failed dependency,
+               or Semgrep ERROR must be explained by the PR body or it is CHANGES REQUIRED.
+               Say first if the PR changes .github/, .claude/ or CLAUDE.md.
+
+            Post ONE summary comment on the PR with `gh pr comment`. List findings by severity,
+            each with file:line. End the comment with exactly one line:
+            VERDICT: READY TO MERGE at ${{ env.HEAD }}
+            or
+            VERDICT: CHANGES REQUIRED at ${{ env.HEAD }}
+            Choose READY TO MERGE only when you found nothing that blocks and CHECKS EXIT is 0,0.
+
+      # The review action skips without failing in some cases, for example when this workflow
+      # differs from the default branch copy (the PR that installs or changes it). Fail closed.
+      - name: Fail when no verdict was posted for the head commit
+        run: |
+          if ! gh pr view "$PR" --json comments --jq '.comments[].body' | grep -Eq "VERDICT: (READY TO MERGE|CHANGES REQUIRED) at $HEAD"; then
+            echo "::error::No review verdict for $HEAD. If this PR changes pr-verify.yml, the review action refuses to run on it: a person reviews and merges it."
+            exit 1
+          fi
+
+      - name: Fail when a check failed
+        if: steps.checks.outputs.status != '0' || steps.semgrep.outputs.status != '0'
+        run: |
+          echo "::error::A tamper, dependency or Semgrep check failed. See the step summary."
+          exit 1
